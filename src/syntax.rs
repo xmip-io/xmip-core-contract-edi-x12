@@ -41,7 +41,7 @@ const ISA_PADDED: [usize; 4] = [2, 4, 6, 8];
 /// where X12 pads it, and refused, in words that follow the segment's
 /// name, where it is not then its width.
 fn isa_element(number: usize, value: &mut String) -> Result<(), ContractError> {
-    let element = number + 1;
+    let element = number.saturating_add(1);
     let Some(&width) = ISA_WIDTHS.get(number) else {
         return Err(ContractError::new(format!(
             "has an element ISA{element:02}, past ISA16"
@@ -49,7 +49,7 @@ fn isa_element(number: usize, value: &mut String) -> Result<(), ContractError> {
     };
     let length = value.chars().count();
     if ISA_PADDED.contains(&element) && length < width {
-        value.extend(std::iter::repeat_n(' ', width - length));
+        value.extend(std::iter::repeat_n(' ', width.saturating_sub(length)));
     }
     if value.chars().count() == width {
         Ok(())
@@ -131,9 +131,9 @@ impl Interchange {
         // One element's value at a time, kept and cleared: the ISA's is
         // padded before it is written.
         let mut value = String::new();
-        for (index, segment) in self.segments.iter().enumerate() {
+        for (segment, number) in self.segments.iter().zip(1_usize..) {
             let refused = |what: &str| {
-                ContractError::new(format!("segment {} ({}) {what}", index + 1, segment.tag))
+                ContractError::new(format!("segment {number} ({}) {what}", segment.tag))
             };
             text.push_str(&segment.tag);
             for (number, element) in segment.elements.iter().enumerate() {
@@ -167,7 +167,7 @@ impl Interchange {
     /// Every `ST`, numbered from 1, with the `GS` in force at it.
     pub fn transaction_sets(&self) -> impl Iterator<Item = (usize, &Segment, Option<&Segment>)> {
         let mut group = None;
-        let mut ordinal = 0;
+        let mut ordinal = 0_usize;
         self.segments.iter().filter_map(move |segment| {
             if segment.tag == "GS" {
                 group = Some(segment);
@@ -175,7 +175,7 @@ impl Interchange {
             if segment.tag != "ST" {
                 return None;
             }
-            ordinal += 1;
+            ordinal = ordinal.saturating_add(1);
             Some((ordinal, segment, group))
         })
     }
@@ -184,30 +184,40 @@ impl Interchange {
     #[must_use]
     pub fn soundness(&self) -> Vec<ValidationIssue> {
         let mut issues = Vec::new();
-        let first = &self.segments[0];
-        let last = self.segments.len() - 1;
-        if self.segments[last].tag != "IEA" {
-            issues.push(self.envelope("the interchange does not close with IEA", last));
+        let closing = (self.segments.len().checked_sub(1))
+            .and_then(|end| Some((end, self.segments.get(end)?)));
+        let (Some(first), Some((end, last))) = (self.segments.first(), closing) else {
+            // A read interchange holds its ISA at least: the walk refuses
+            // text that does not open with one.
+            return issues;
+        };
+        if last.tag != "IEA" {
+            issues.push(self.envelope("the interchange does not close with IEA", end));
         }
         // Each open set and group: where it opened and its control number,
         // borrowed from its header; a group with the sets before it.
         let mut open_set: Option<(usize, &str)> = None;
         let mut open_group: Option<(usize, &str, usize)> = None;
-        let mut sets = 0;
-        let mut groups = 0;
+        let mut sets = 0_usize;
+        let mut groups = 0_usize;
         for (n, segment) in self.segments.iter().enumerate() {
             match segment.tag.as_str() {
                 "ST" => {
                     if let Some((start, _)) = open_set {
-                        let message = format!("ST inside the set opened at segment {}", start + 1);
+                        let message = format!(
+                            "ST inside the set opened at segment {}",
+                            start.saturating_add(1)
+                        );
                         issues.push(self.envelope(message, n));
                     }
                     open_set = Some((n, segment.simple(2)));
-                    sets += 1;
+                    sets = sets.saturating_add(1);
                 }
                 "SE" => match open_set.take() {
                     Some((start, control)) => {
-                        let counted = (n - start + 1, "segments", "set");
+                        // The ST and the SE counted, and what lies between.
+                        let within = n.saturating_sub(start).saturating_add(1);
+                        let counted = (within, "segments", "set");
                         self.closing(n, counted, ("ST", control), &mut issues);
                     }
                     None => issues.push(self.envelope("SE with no set open", n)),
@@ -217,11 +227,11 @@ impl Interchange {
                         issues.push(self.envelope("GS inside an open group", n));
                     }
                     open_group = Some((n, segment.simple(6), sets));
-                    groups += 1;
+                    groups = groups.saturating_add(1);
                 }
                 "GE" => match open_group.take() {
                     Some((_, control, before)) => {
-                        let counted = (sets - before, "sets", "group");
+                        let counted = (sets.saturating_sub(before), "sets", "group");
                         self.closing(n, counted, ("GS", control), &mut issues);
                     }
                     None => issues.push(self.envelope("GE with no group open", n)),
@@ -252,7 +262,9 @@ impl Interchange {
         (opener, control): (&str, &str),
         issues: &mut Vec<ValidationIssue>,
     ) {
-        let segment = &self.segments[n];
+        let Some(segment) = self.segments.get(n) else {
+            return;
+        };
         let count = segment.simple(1);
         if count.parse::<usize>().ok() != Some(counted) {
             let message = format!(
@@ -270,7 +282,11 @@ impl Interchange {
 
     /// An envelope departure, `message`, placed at segment `n`.
     fn envelope(&self, message: impl Into<String>, n: usize) -> ValidationIssue {
-        let at = format!("segment {} ({})", n + 1, self.segments[n].tag);
+        let tag = self
+            .segments
+            .get(n)
+            .map_or("", |segment| segment.tag.as_str());
+        let at = format!("segment {} ({tag})", n.saturating_add(1));
         ValidationIssue::at("envelope", message, at)
     }
 }
@@ -279,7 +295,7 @@ impl Interchange {
 mod tests {
     use super::*;
 
-    pub const SOUND: &str = "ISA*00*          *00*          *ZZ*SENDER         *ZZ*RECEIVER       \
+    const SOUND: &str = "ISA*00*          *00*          *ZZ*SENDER         *ZZ*RECEIVER       \
 *260908*1030*U*00401*000000001*0*P*>~GS*PO*SENDER*RECEIVER*20260908*1030*1*X*004010~\
 ST*850*0001~BEG*00*SA*PO4711**20260908~PO1*1*2*EA*10.00**VP*X001~SE*4*0001~\
 GE*1*1~IEA*1*000000001~";
