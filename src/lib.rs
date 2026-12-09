@@ -307,14 +307,8 @@ GE*1*1~IEA*1*000000001~";
     #[test]
     fn edi_x12_declares_its_settings_and_reads_through_them() {
         use declaration::SETTINGS;
-        use xcore::settings::Applies;
-        assert!(SETTINGS.problems().is_empty(), "{:?}", SETTINGS.problems());
-        let given = |name: &str, value: &str| {
-            (
-                name.to_string(),
-                xcore::settings::Given::Text(value.to_string()),
-            )
-        };
+        use xcore::settings::{Applies, given};
+        SETTINGS.assert_sound();
         assert!(X12Factory.open(Applies::Both, &[]).is_ok(), "bare");
         let bound = X12Factory
             .open(Applies::Receive, &[given("reference", "850:004010")])
