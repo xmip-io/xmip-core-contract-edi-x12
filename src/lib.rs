@@ -1,4 +1,11 @@
 #![forbid(unsafe_code)]
+// A Party's bytes are read here: every offset, length and index is checked
+// and refused when it does not fit, never wrapped or a panic; the tests'
+// own made-up bytes are left to them.
+#![cfg_attr(
+    not(test),
+    warn(clippy::arithmetic_side_effects, clippy::indexing_slicing)
+)]
 
 //! The ASC X12 content contract — a technology of `xmip-core-contract`.
 //!
@@ -32,6 +39,9 @@ pub mod segments;
 pub mod syntax;
 
 #[cfg(feature = "default")]
+use std::borrow::Cow;
+
+#[cfg(feature = "default")]
 use contract::segment::Segment;
 #[cfg(feature = "default")]
 use contract::{
@@ -61,33 +71,36 @@ impl TransactionSet {
     /// An identifier that is not three digits, or more than two parts.
     pub fn parse(reference: &str) -> Result<Self, ContractError> {
         let parts: Vec<&str> = reference.split(':').map(str::trim).collect();
-        let identifier = parts[0];
-        let sound = identifier.len() == 3 && identifier.bytes().all(|b| b.is_ascii_digit());
+        let sound = |identifier: &str| {
+            identifier.len() == 3 && identifier.bytes().all(|b| b.is_ascii_digit())
+        };
         match parts.as_slice() {
-            [_] if sound => Ok(Self {
-                identifier: identifier.to_string(),
+            [identifier] if sound(identifier) => Ok(Self {
+                identifier: (*identifier).to_string(),
                 version: None,
             }),
-            [_, version] if sound && !version.is_empty() => Ok(Self {
-                identifier: identifier.to_string(),
+            [identifier, version] if sound(identifier) && !version.is_empty() => Ok(Self {
+                identifier: (*identifier).to_string(),
                 version: Some(version.to_ascii_uppercase()),
             }),
-            _ => Err(ContractError {
-                message: format!("{reference:?} is not SET or SET:VERSION, the set three digits"),
-            }),
+            _ => Err(ContractError::new(format!(
+                "{reference:?} is not SET or SET:VERSION, the set three digits"
+            ))),
         }
     }
 
-    fn reference(&self) -> String {
+    /// `SET:VERSION`, or the set alone, borrowed when it is alone.
+    fn reference(&self) -> Cow<'_, str> {
         match &self.version {
-            Some(version) => format!("{}:{version}", self.identifier),
-            None => self.identifier.clone(),
+            Some(version) => Cow::Owned(format!("{}:{version}", self.identifier)),
+            None => Cow::Borrowed(&self.identifier),
         }
     }
 }
 
 /// The X12 contract, bare or bound to a transaction set.
 #[cfg(feature = "default")]
+#[derive(Debug)]
 pub struct X12 {
     descriptor: ContractDescriptor,
     transaction_set: Option<TransactionSet>,
@@ -99,7 +112,7 @@ impl X12 {
     #[must_use]
     pub fn new() -> Self {
         Self {
-            descriptor: descriptor("edi-x12"),
+            descriptor: descriptor("edi-x12".to_string()),
             transaction_set: None,
         }
     }
@@ -108,7 +121,7 @@ impl X12 {
     #[must_use]
     pub fn of(transaction_set: TransactionSet) -> Self {
         Self {
-            descriptor: descriptor(&format!("edi-x12:{}", transaction_set.reference())),
+            descriptor: descriptor(format!("edi-x12:{}", transaction_set.reference())),
             transaction_set: Some(transaction_set),
         }
     }
@@ -128,9 +141,9 @@ impl Default for X12 {
 }
 
 #[cfg(feature = "default")]
-fn descriptor(id: &str) -> ContractDescriptor {
+fn descriptor(id: String) -> ContractDescriptor {
     ContractDescriptor {
-        id: ContractId(id.to_string()),
+        id: ContractId(id),
         version: "1".to_string(),
         representation: "application/EDI-X12".to_string(),
     }
@@ -144,11 +157,7 @@ impl Contract for X12 {
 
     fn identify(&self, stream: &Stream) -> Result<bool, ContractError> {
         if stream.media_type().is_some_and(|m| {
-            m.split(';')
-                .next()
-                .unwrap_or("")
-                .trim()
-                .eq_ignore_ascii_case("application/EDI-X12")
+            contract::media::essence(m).eq_ignore_ascii_case("application/EDI-X12")
         }) {
             return Ok(true);
         }
@@ -174,7 +183,7 @@ impl Contract for X12 {
                 if let Some(message) = mismatch(wanted, header, group) {
                     issues.push(ValidationIssue::new(
                         "transaction-set",
-                        &message,
+                        message,
                         Some(format!("set {ordinal}")),
                     ));
                 }
@@ -194,11 +203,14 @@ fn mismatch(wanted: &TransactionSet, header: &Segment, group: Option<&Segment>) 
             wanted.identifier
         ));
     }
+    // The bound version is upper case, so `GS08` is compared ignoring case
+    // and told upper-cased, as it was compared.
     if let Some(version) = &wanted.version {
-        let actual = group.map_or("", |g| g.simple(8)).to_ascii_uppercase();
-        if actual != *version {
+        let actual = group.map_or("", |g| g.simple(8));
+        if !actual.eq_ignore_ascii_case(version) {
             return Some(format!(
-                "is {identifier} {actual}, the contract is {}",
+                "is {identifier} {}, the contract is {}",
+                actual.to_ascii_uppercase(),
                 wanted.reference()
             ));
         }
@@ -209,6 +221,7 @@ fn mismatch(wanted: &TransactionSet, header: &Segment, group: Option<&Segment>) 
 /// Loads the contract a Location names: an empty reference is the bare
 /// contract, anything else a transaction set, `850` or `850:004010`.
 #[cfg(feature = "default")]
+#[derive(Debug)]
 pub struct X12Factory;
 
 #[cfg(feature = "default")]
@@ -242,44 +255,38 @@ GE*1*1~IEA*1*000000001~";
 
     #[test]
     fn a_sound_interchange_holds_bare_and_bound() {
+        const LOOKED: &str = "a Stream in memory should be looked at";
+        const JUDGED: &str = "a Stream in memory should be judged";
         let bare = X12::new();
-        assert!(bare.identify(&stream(ORDER, None)).expect("identify"));
-        assert!(
-            bare.identify(&stream("x", Some("application/edi-x12; charset=us-ascii")))
-                .expect("identify")
-        );
-        assert!(!bare.identify(&stream("UNB+", None)).expect("identify"));
-        assert!(bare.validate(&stream(ORDER, None)).expect("validate").valid);
-        let bound = X12Factory.load("850:004010").expect("load");
+        assert!(bare.identify(&stream(ORDER, None)).expect(LOOKED));
+        let typed = stream("x", Some("application/edi-x12; charset=us-ascii"));
+        assert!(bare.identify(&typed).expect(LOOKED));
+        assert!(!bare.identify(&stream("UNB+", None)).expect(LOOKED));
+        assert!(bare.validate(&stream(ORDER, None)).expect(JUDGED).valid);
+        let bound = X12Factory
+            .load("850:004010")
+            .expect("a set and version should bind");
         assert_eq!(bound.descriptor().id.0, "edi-x12:850:004010");
-        assert!(
-            bound
-                .validate(&stream(ORDER, None))
-                .expect("validate")
-                .valid
-        );
-        assert!(X12::of(TransactionSet::parse("850").expect("parse")).is_bound());
-        assert!(
-            !X12Factory
-                .load(" ")
-                .expect("bare")
-                .descriptor()
-                .id
-                .0
-                .contains(':')
-        );
+        assert!(bound.validate(&stream(ORDER, None)).expect(JUDGED).valid);
+        let set = TransactionSet::parse("850").expect("a set alone should read");
+        assert!(X12::of(set).is_bound());
+        let blank = X12Factory
+            .load(" ")
+            .expect("a blank reference should load the bare contract");
+        assert!(!blank.descriptor().id.0.contains(':'));
     }
 
     #[test]
     fn a_set_or_version_that_is_not_the_contract_is_named() {
-        let bound = X12::of(TransactionSet::parse("810:004010").expect("parse"));
-        let result = bound.validate(&stream(ORDER, None)).expect("validate");
+        const JUDGED: &str = "a Stream in memory should be judged";
+        let set = TransactionSet::parse("810:004010").expect("a set and version should read");
+        let result = X12::of(set).validate(&stream(ORDER, None)).expect(JUDGED);
         assert!(!result.valid);
         assert_eq!(result.issues[0].code, "transaction-set");
         assert_eq!(result.issues[0].message, "is 850, the contract is 810");
         assert_eq!(result.issues[0].path.as_deref(), Some("set 1"));
-        let bound = X12::of(TransactionSet::parse("850:005010").expect("parse"));
-        let result = bound.validate(&stream(ORDER, None)).expect("validate");
+        let set = TransactionSet::parse("850:005010").expect("a set and version should read");
+        let result = X12::of(set).validate(&stream(ORDER, None)).expect(JUDGED);
         assert_eq!(
             result.issues[0].message,
             "is 850 004010, the contract is 850:005010"
@@ -288,17 +295,18 @@ GE*1*1~IEA*1*000000001~";
 
     #[test]
     fn what_is_unsound_does_not_hold() {
+        const JUDGED: &str = "a Stream in memory should be judged";
         let result = X12::new()
             .validate(&stream(&ORDER.replace("IEA*1*", "IEA*2*"), None))
-            .expect("validate");
+            .expect(JUDGED);
         assert!(!result.valid);
         assert_eq!(result.issues[0].code, "envelope");
         let result = X12::new()
             .validate(&stream("ISA*short~", None))
-            .expect("validate");
+            .expect(JUDGED);
         assert_eq!(result.issues[0].code, "malformed");
         let binary = Stream::new(StreamId::new(1), vec![0xff, 0xfe], None);
-        assert!(!X12::new().validate(&binary).expect("validate").valid);
+        assert!(!X12::new().validate(&binary).expect(JUDGED).valid);
         assert!(TransactionSet::parse("85").is_err());
         assert!(TransactionSet::parse("850:").is_err());
         assert!(TransactionSet::parse("a:b:c").is_err());
@@ -312,12 +320,12 @@ GE*1*1~IEA*1*000000001~";
         assert!(X12Factory.open(Applies::Both, &[]).is_ok(), "bare");
         let bound = X12Factory
             .open(Applies::Receive, &[given("reference", "850:004010")])
-            .expect("bound");
+            .expect("a reference setting should bind");
         assert!(bound.descriptor().id.0.contains("edi-x12:850:004010"));
         let refused = X12Factory
             .open(Applies::Send, &[given("unheard_of", "x")])
             .err()
-            .expect("an unknown setting is refused");
+            .expect("an unknown setting should be refused");
         assert!(
             refused.message.contains("unheard_of"),
             "{}",

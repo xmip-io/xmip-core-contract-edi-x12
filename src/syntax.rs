@@ -18,7 +18,7 @@
 //! at all, else `envelope` for a departure of `ISA`/`IEA`, `GS`/`GE` or
 //! `ST`/`SE`; its `path` is `segment N (TAG)`.
 
-use contract::ValidationIssue;
+use contract::{ContractError, ValidationIssue};
 // The segment is the capability's: EDIFACT and X12 read the same shape
 // (ADR-0044); the syntax that cuts it out of an interchange is this crate's.
 use contract::segment::Segment;
@@ -37,27 +37,31 @@ pub const ISA_WIDTHS: [usize; 16] = [2, 10, 2, 10, 2, 15, 2, 15, 6, 4, 1, 5, 9, 
 /// it is or refused.
 const ISA_PADDED: [usize; 4] = [2, 4, 6, 8];
 
-/// `value` as `ISA` element `number` (from 0) is written: padded where
-/// X12 pads it, and refused where it is not then its width.
-fn isa_element(number: usize, mut value: String) -> Result<String, String> {
-    let element = number + 1;
+/// `value` made `ISA` element `number` (from 0) as it is written: padded
+/// where X12 pads it, and refused, in words that follow the segment's
+/// name, where it is not then its width.
+fn isa_element(number: usize, value: &mut String) -> Result<(), ContractError> {
+    let element = number.saturating_add(1);
     let Some(&width) = ISA_WIDTHS.get(number) else {
-        return Err(format!("has an element ISA{element:02}, past ISA16"));
+        return Err(ContractError::new(format!(
+            "has an element ISA{element:02}, past ISA16"
+        )));
     };
     let length = value.chars().count();
     if ISA_PADDED.contains(&element) && length < width {
-        value.extend(std::iter::repeat_n(' ', width - length));
+        value.extend(std::iter::repeat_n(' ', width.saturating_sub(length)));
     }
     if value.chars().count() == width {
-        Ok(value)
+        Ok(())
     } else {
-        Err(format!(
+        Err(ContractError::new(format!(
             "holds ISA{element:02} {value:?}, which X12 fixes at {width} characters"
-        ))
+        )))
     }
 }
 
 /// A read interchange.
+#[derive(Debug)]
 pub struct Interchange {
     delimiters: Delimiters,
     segments: Vec<Segment>,
@@ -85,10 +89,9 @@ impl Interchange {
     pub fn parse(text: &str) -> Result<Self, ValidationIssue> {
         let walk = Self::walk(text)?;
         let delimiters = walk.delimiters();
-        let mut segments = Vec::new();
-        for lying in walk {
-            segments.push(lying?.segment());
-        }
+        let segments = walk
+            .map(|lying| lying.map(|lying| lying.segment()))
+            .collect::<Result<_, _>>()?;
         Ok(Self {
             delimiters,
             segments,
@@ -119,18 +122,23 @@ impl Interchange {
     ///
     /// # Errors
     /// A value carries a separator, or an `ISA` element is not its width.
-    pub fn written(&self) -> Result<String, String> {
+    pub fn written(&self) -> Result<String, ContractError> {
         // Every separator is ASCII, as the shape reads the ISA.
         let d = self.delimiters;
         let [separator, composite, terminator] =
             [d.element, d.composite, d.terminator].map(char::from);
         let mut text = String::new();
-        for (index, segment) in self.segments.iter().enumerate() {
-            let refused = |what: String| format!("segment {} ({}) {what}", index + 1, segment.tag);
+        // One element's value at a time, kept and cleared: the ISA's is
+        // padded before it is written.
+        let mut value = String::new();
+        for (segment, number) in self.segments.iter().zip(1_usize..) {
+            let refused = |what: &str| {
+                ContractError::new(format!("segment {number} ({}) {what}", segment.tag))
+            };
             text.push_str(&segment.tag);
             for (number, element) in segment.elements.iter().enumerate() {
                 text.push(separator);
-                let mut value = String::new();
+                value.clear();
                 for (at, component) in element.iter().enumerate() {
                     if at > 0 {
                         value.push(composite);
@@ -141,14 +149,13 @@ impl Interchange {
                         .chars()
                         .any(|ch| ch == separator || ch == terminator || ch == composite);
                     if carries {
-                        return Err(refused(format!(
-                            "holds {component:?}, which carries a separator"
-                        )));
+                        let what = format!("holds {component:?}, which carries a separator");
+                        return Err(refused(&what));
                     }
                     value.push_str(component);
                 }
                 if segment.tag == "ISA" {
-                    value = isa_element(number, value).map_err(refused)?;
+                    isa_element(number, &mut value).map_err(|unfit| refused(&unfit.message))?;
                 }
                 text.push_str(&value);
             }
@@ -160,7 +167,7 @@ impl Interchange {
     /// Every `ST`, numbered from 1, with the `GS` in force at it.
     pub fn transaction_sets(&self) -> impl Iterator<Item = (usize, &Segment, Option<&Segment>)> {
         let mut group = None;
-        let mut ordinal = 0;
+        let mut ordinal = 0_usize;
         self.segments.iter().filter_map(move |segment| {
             if segment.tag == "GS" {
                 group = Some(segment);
@@ -168,7 +175,7 @@ impl Interchange {
             if segment.tag != "ST" {
                 return None;
             }
-            ordinal += 1;
+            ordinal = ordinal.saturating_add(1);
             Some((ordinal, segment, group))
         })
     }
@@ -177,97 +184,110 @@ impl Interchange {
     #[must_use]
     pub fn soundness(&self) -> Vec<ValidationIssue> {
         let mut issues = Vec::new();
-        let at = |n: usize| format!("segment {} ({})", n + 1, self.segments[n].tag);
-        let envelope = |message: &str, n: usize| ValidationIssue::at("envelope", message, at(n));
-        let first = &self.segments[0];
-        let last = self.segments.len() - 1;
-        if self.segments[last].tag != "IEA" {
-            issues.push(envelope("the interchange does not close with IEA", last));
+        let closing = (self.segments.len().checked_sub(1))
+            .and_then(|end| Some((end, self.segments.get(end)?)));
+        let (Some(first), Some((end, last))) = (self.segments.first(), closing) else {
+            // A read interchange holds its ISA at least: the walk refuses
+            // text that does not open with one.
+            return issues;
+        };
+        if last.tag != "IEA" {
+            issues.push(self.envelope("the interchange does not close with IEA", end));
         }
-        let mut open_set: Option<(usize, String)> = None;
-        let mut open_group: Option<(usize, String, usize)> = None;
-        let mut sets = 0;
-        let mut groups = 0;
+        // Each open set and group: where it opened and its control number,
+        // borrowed from its header; a group with the sets before it.
+        let mut open_set: Option<(usize, &str)> = None;
+        let mut open_group: Option<(usize, &str, usize)> = None;
+        let mut sets = 0_usize;
+        let mut groups = 0_usize;
         for (n, segment) in self.segments.iter().enumerate() {
             match segment.tag.as_str() {
                 "ST" => {
-                    if let Some((start, _)) = &open_set {
-                        let message = format!("ST inside the set opened at segment {}", start + 1);
-                        issues.push(envelope(&message, n));
+                    if let Some((start, _)) = open_set {
+                        let message = format!(
+                            "ST inside the set opened at segment {}",
+                            start.saturating_add(1)
+                        );
+                        issues.push(self.envelope(message, n));
                     }
-                    open_set = Some((n, segment.simple(2).to_string()));
-                    sets += 1;
+                    open_set = Some((n, segment.simple(2)));
+                    sets = sets.saturating_add(1);
                 }
                 "SE" => match open_set.take() {
                     Some((start, control)) => {
-                        let counted = n - start + 1;
-                        if segment.simple(1).parse::<usize>().ok() != Some(counted) {
-                            let message = format!(
-                                "SE counts {} segments, the set has {counted}",
-                                segment.simple(1)
-                            );
-                            issues.push(envelope(&message, n));
-                        }
-                        if segment.simple(2) != control {
-                            let message =
-                                format!("SE closes {}, ST opened {control}", segment.simple(2));
-                            issues.push(envelope(&message, n));
-                        }
+                        // The ST and the SE counted, and what lies between.
+                        let within = n.saturating_sub(start).saturating_add(1);
+                        let counted = (within, "segments", "set");
+                        self.closing(n, counted, ("ST", control), &mut issues);
                     }
-                    None => issues.push(envelope("SE with no set open", n)),
+                    None => issues.push(self.envelope("SE with no set open", n)),
                 },
                 "GS" => {
                     if open_group.is_some() {
-                        issues.push(envelope("GS inside an open group", n));
+                        issues.push(self.envelope("GS inside an open group", n));
                     }
-                    open_group = Some((n, segment.simple(6).to_string(), sets));
-                    groups += 1;
+                    open_group = Some((n, segment.simple(6), sets));
+                    groups = groups.saturating_add(1);
                 }
                 "GE" => match open_group.take() {
                     Some((_, control, before)) => {
-                        let in_group = sets - before;
-                        if segment.simple(1).parse::<usize>().ok() != Some(in_group) {
-                            let message = format!(
-                                "GE counts {} sets, the group has {in_group}",
-                                segment.simple(1)
-                            );
-                            issues.push(envelope(&message, n));
-                        }
-                        if segment.simple(2) != control {
-                            let message =
-                                format!("GE closes {}, GS opened {control}", segment.simple(2));
-                            issues.push(envelope(&message, n));
-                        }
+                        let counted = (sets.saturating_sub(before), "sets", "group");
+                        self.closing(n, counted, ("GS", control), &mut issues);
                     }
-                    None => issues.push(envelope("GE with no group open", n)),
+                    None => issues.push(self.envelope("GE with no group open", n)),
                 },
                 "IEA" => {
-                    if segment.simple(1).parse::<usize>().ok() != Some(groups) {
-                        let message = format!(
-                            "IEA counts {} groups, the interchange has {groups}",
-                            segment.simple(1)
-                        );
-                        issues.push(envelope(&message, n));
-                    }
-                    if segment.simple(2) != first.simple(13) {
-                        let message = format!(
-                            "IEA closes {}, ISA opened {}",
-                            segment.simple(2),
-                            first.simple(13)
-                        );
-                        issues.push(envelope(&message, n));
-                    }
+                    let counted = (groups, "groups", "interchange");
+                    self.closing(n, counted, ("ISA", first.simple(13)), &mut issues);
                 }
                 _ => {}
             }
         }
         if let Some((start, _)) = open_set {
-            issues.push(envelope("the set is never closed by SE", start));
+            issues.push(self.envelope("the set is never closed by SE", start));
         }
         if let Some((start, _, _)) = open_group {
-            issues.push(envelope("the group is never closed by GE", start));
+            issues.push(self.envelope("the group is never closed by GE", start));
         }
         issues
+    }
+
+    /// The closing segment at `n` held to what it closes: its first element
+    /// counts the `whole`'s `counted` `units`, its second repeats `control`,
+    /// the control number the `opener` gave.
+    fn closing(
+        &self,
+        n: usize,
+        (counted, units, whole): (usize, &str, &str),
+        (opener, control): (&str, &str),
+        issues: &mut Vec<ValidationIssue>,
+    ) {
+        let Some(segment) = self.segments.get(n) else {
+            return;
+        };
+        let count = segment.simple(1);
+        if count.parse::<usize>().ok() != Some(counted) {
+            let message = format!(
+                "{} counts {count} {units}, the {whole} has {counted}",
+                segment.tag
+            );
+            issues.push(self.envelope(message, n));
+        }
+        let closes = segment.simple(2);
+        if closes != control {
+            let message = format!("{} closes {closes}, {opener} opened {control}", segment.tag);
+            issues.push(self.envelope(message, n));
+        }
+    }
+
+    /// An envelope departure, `message`, placed at segment `n`.
+    fn envelope(&self, message: impl Into<String>, n: usize) -> ValidationIssue {
+        let tag = self
+            .segments
+            .get(n)
+            .map_or("", |segment| segment.tag.as_str());
+        let at = format!("segment {} ({tag})", n.saturating_add(1));
+        ValidationIssue::at("envelope", message, at)
     }
 }
 
@@ -275,32 +295,37 @@ impl Interchange {
 mod tests {
     use super::*;
 
-    pub const SOUND: &str = "ISA*00*          *00*          *ZZ*SENDER         *ZZ*RECEIVER       \
+    const SOUND: &str = "ISA*00*          *00*          *ZZ*SENDER         *ZZ*RECEIVER       \
 *260908*1030*U*00401*000000001*0*P*>~GS*PO*SENDER*RECEIVER*20260908*1030*1*X*004010~\
 ST*850*0001~BEG*00*SA*PO4711**20260908~PO1*1*2*EA*10.00**VP*X001~SE*4*0001~\
 GE*1*1~IEA*1*000000001~";
 
+    const PARSED: &str = "the interchange should parse";
+    const DECLARED: &str = "the ISA should declare the separators";
+    const SOUND_SEGMENT: &str = "the segment should be sound";
+
     #[test]
     fn a_sound_interchange_reads_and_has_no_issues() {
-        let interchange = Interchange::parse(SOUND).expect("parse");
+        let interchange = Interchange::parse(SOUND).expect(PARSED);
         assert_eq!(interchange.delimiters().element, b'*');
         assert_eq!(interchange.delimiters().composite, b'>');
         // One reader of the ISA: the shape's, whatever reads the interchange.
-        let declared = x12_shape::delimiters(SOUND.as_bytes()).expect("declared");
+        let declared = x12_shape::delimiters(SOUND.as_bytes()).expect(DECLARED);
         assert_eq!(interchange.delimiters(), declared);
         assert_eq!(interchange.segments().len(), 8);
         assert_eq!(interchange.soundness(), [] as [ValidationIssue; 0]);
         let sets: Vec<_> = interchange.transaction_sets().collect();
         assert_eq!(sets.len(), 1);
         assert_eq!(sets[0].1.simple(1), "850");
-        assert_eq!(sets[0].2.expect("group").simple(8), "004010");
+        let group = sets[0].2.expect("the set should lie in a group");
+        assert_eq!(group.simple(8), "004010");
         assert_eq!(interchange.segments()[0].simple(13), "000000001");
     }
 
     #[test]
     fn line_breaks_after_terminators_are_tolerated() {
         let broken = SOUND.replace('~', "~\r\n");
-        let interchange = Interchange::parse(&broken).expect("parse");
+        let interchange = Interchange::parse(&broken).expect(PARSED);
         assert_eq!(interchange.segments().len(), 8);
         assert_eq!(interchange.soundness(), [] as [ValidationIssue; 0]);
     }
@@ -311,9 +336,7 @@ GE*1*1~IEA*1*000000001~";
             .replace("SE*4*0001", "SE*5*0002")
             .replace("GE*1*1", "GE*2*9")
             .replace("IEA*1*000000001", "IEA*3*000000002");
-        let issues = Interchange::parse(&wrong_counts)
-            .expect("parse")
-            .soundness();
+        let issues = Interchange::parse(&wrong_counts).expect(PARSED).soundness();
         let messages: Vec<&str> = issues.iter().map(|i| i.message.as_str()).collect();
         assert_eq!(issues.len(), 6, "{messages:?}");
         assert!(messages[0].starts_with("SE counts 5 segments, the set has 4"));
@@ -326,7 +349,7 @@ GE*1*1~IEA*1*000000001~";
         assert_eq!(issues[0].path.as_deref(), Some("segment 6 (SE)"));
 
         let unclosed = SOUND.replace("SE*4*0001~GE*1*1~IEA*1*000000001~", "");
-        let issues = Interchange::parse(&unclosed).expect("parse").soundness();
+        let issues = Interchange::parse(&unclosed).expect(PARSED).soundness();
         assert!(
             issues
                 .iter()
@@ -346,21 +369,30 @@ GE*1*1~IEA*1*000000001~";
 
     #[test]
     fn isa_is_written_back_at_its_fixed_widths() {
-        let mut interchange = Interchange::parse(SOUND).expect("parse");
-        assert_eq!(interchange.written().expect("written"), SOUND);
+        let mut interchange = Interchange::parse(SOUND).expect(PARSED);
+        let written = interchange
+            .written()
+            .expect("the interchange as read should be written");
+        assert_eq!(written, SOUND);
         assert_eq!(interchange.segments()[0].simple(6), "SENDER");
         interchange.segments_mut()[0].elements[5] = vec!["OTHER".into()];
-        let written = interchange.written().expect("padded");
+        let written = interchange
+            .written()
+            .expect("a short sender should be padded");
         assert!(written.starts_with("ISA*00*          *00*          *ZZ*OTHER          *"));
         assert_eq!(written.find('~'), Some(x12_shape::ISA_LENGTH - 1));
         interchange.segments_mut()[0].elements[5] = vec!["A SENDER LONGER THAN 15".into()];
-        let refused = interchange.written().expect_err("too wide");
+        let refused = interchange
+            .written()
+            .expect_err("a sender wider than its 15 should be refused")
+            .message;
         assert!(refused.contains("ISA06"), "{refused}");
         interchange.segments_mut()[0].elements[5] = vec!["SENDER".into()];
         interchange.segments_mut()[0].elements[12] = vec!["1".into()];
         let refused = interchange
             .written()
-            .expect_err("a control number is never padded");
+            .expect_err("a control number should never be padded")
+            .message;
         assert!(refused.contains("ISA13"), "{refused}");
     }
 
@@ -375,7 +407,11 @@ GE*1*1~IEA*1*000000001~";
         let bad_tag = SOUND.replace("BEG*", "b*");
         assert!(Interchange::parse(&bad_tag).is_err());
         // The ISA is refused in the shape's words, as the shape reads it.
-        let refused = |text: &str| Interchange::parse(text).err().expect("refused").message;
+        let refused = |text: &str| {
+            Interchange::parse(text)
+                .expect_err("what is not X12 should be refused")
+                .message
+        };
         let same = SOUND.replace("*>~", "*>*");
         assert_eq!(refused(&same), "an ISA without distinct separators");
         let wide = SOUND.replace("*>~", "*>\u{a7}");
@@ -388,7 +424,7 @@ GE*1*1~IEA*1*000000001~";
         // The whitespace before the ISA is passed over.
         let spaced = format!("\r\n {SOUND}");
         assert_eq!(
-            Interchange::parse(&spaced).expect("parse").segments().len(),
+            Interchange::parse(&spaced).expect(PARSED).segments().len(),
             8
         );
     }
@@ -399,14 +435,15 @@ GE*1*1~IEA*1*000000001~";
     #[test]
     fn a_walk_yields_a_segment_at_a_time_and_stops_where_it_is_left() {
         let text = format!("{ISA}~ST*850*0001~BEG*00*SA*PO4711~SE*3*0001~IEA*1*000000001");
-        let mut walk = Interchange::walk(&text).expect("declared");
+        let mut walk = Interchange::walk(&text).expect(DECLARED);
         assert_eq!(walk.delimiters().terminator, b'~');
-        assert_eq!(walk.next().expect("ISA").expect("sound").tag(), "ISA");
-        let st = walk.next().expect("ST").expect("sound");
+        let mut next = || walk.next().expect("a segment should lie next");
+        assert_eq!(next().expect(SOUND_SEGMENT).tag(), "ISA");
+        let st = next().expect(SOUND_SEGMENT);
         assert_eq!(st.segment().element(1), ["850"]);
-        assert_eq!(walk.next().expect("BEG").expect("sound").tag(), "BEG");
-        assert_eq!(walk.next().expect("SE").expect("sound").tag(), "SE");
-        let open = walk.next().expect("IEA").expect_err("no terminator");
+        assert_eq!(next().expect(SOUND_SEGMENT).tag(), "BEG");
+        assert_eq!(next().expect(SOUND_SEGMENT).tag(), "SE");
+        let open = next().expect_err("a segment without its terminator should be refused");
         assert_eq!(open.message, "a segment without its terminator");
         assert!(walk.next().is_none(), "a walk ends where it refuses");
     }
@@ -416,9 +453,9 @@ GE*1*1~IEA*1*000000001~";
     #[test]
     fn a_terminator_that_is_a_line_break_ends_a_segment() {
         let text = format!("{ISA}\nST*850*0001\nSE*2*0001\nIEA*1*000000001\n");
-        let walked: Vec<String> = Interchange::walk(&text)
-            .expect("declared")
-            .map(|lying| lying.expect("sound").tag().to_string())
+        let walked: Vec<&str> = Interchange::walk(&text)
+            .expect(DECLARED)
+            .map(|lying| lying.expect(SOUND_SEGMENT).tag())
             .collect();
         assert_eq!(walked, ["ISA", "ST", "SE", "IEA"]);
     }
@@ -427,7 +464,7 @@ GE*1*1~IEA*1*000000001~";
     #[test]
     fn nothing_between_two_terminators_is_passed_over() {
         let text = SOUND.replace("ST*850*0001~", "ST*850*0001~~ \r\n~");
-        let interchange = Interchange::parse(&text).expect("parse");
+        let interchange = Interchange::parse(&text).expect(PARSED);
         assert_eq!(interchange.segments().len(), 8);
         assert_eq!(interchange.soundness(), [] as [ValidationIssue; 0]);
     }

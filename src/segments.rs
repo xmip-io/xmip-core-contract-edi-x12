@@ -81,12 +81,17 @@ impl<'a> Lying<'a> {
         text: &'a str,
         delimiters: Delimiters,
     ) -> Result<Self, ValidationIssue> {
-        let text = &text[walked.offset..walked.offset + walked.bytes.len()];
+        let text = walked
+            .offset
+            .checked_add(walked.bytes.len())
+            .and_then(|end| text.get(walked.offset..end))
+            .ok_or_else(|| ValidationIssue::malformed("a segment lies outside the interchange"))?;
         let tag = walked
             .bytes
             .iter()
             .position(|&byte| byte == delimiters.element)
-            .map_or(text, |at| &text[..at]);
+            .and_then(|at| text.get(..at))
+            .unwrap_or(text);
         let sound = (2..=3).contains(&tag.len())
             && tag
                 .chars()
@@ -120,9 +125,11 @@ impl<'a> Lying<'a> {
         let text: &'a str = self.text;
         let mut elements: Vec<Vec<String>> = Vec::new();
         let pieces = self.walked.pieces(&self.delimiters);
-        // The identifier's own element is the identifier.
+        // The identifier's own element is the identifier. The walk cuts its
+        // pieces out of this segment at ASCII separators, so each lies
+        // within it on a character.
         for piece in pieces.skip_while(|piece| piece.element == 0) {
-            let value = text[piece.at].trim().to_string();
+            let value = text.get(piece.at).unwrap_or_default().trim().to_string();
             match elements.last_mut() {
                 Some(element) if piece.component > 0 => element.push(value),
                 _ => elements.push(vec![value]),
