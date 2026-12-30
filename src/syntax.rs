@@ -21,7 +21,7 @@
 use contract::{ContractError, ValidationIssue};
 // The segment is the capability's: EDIFACT and X12 read the same shape
 // (ADR-0044); the syntax that cuts it out of an interchange is this crate's.
-use contract::segment::Segment;
+use contract::segment::{self, Segment};
 use message::segment::Delimiters;
 
 use crate::segments::Segments;
@@ -282,12 +282,7 @@ impl Interchange {
 
     /// An envelope departure, `message`, placed at segment `n`.
     fn envelope(&self, message: impl Into<String>, n: usize) -> ValidationIssue {
-        let tag = self
-            .segments
-            .get(n)
-            .map_or("", |segment| segment.tag.as_str());
-        let at = format!("segment {} ({tag})", n.saturating_add(1));
-        ValidationIssue::at("envelope", message, at)
+        segment::envelope(&self.segments, n, message)
     }
 }
 
