@@ -49,7 +49,7 @@ use contract::{
     ValidationResult,
 };
 #[cfg(feature = "default")]
-use stream::Stream;
+use stream::XmipStream;
 #[cfg(feature = "default")]
 use syntax::Interchange;
 #[cfg(feature = "default")]
@@ -155,7 +155,7 @@ impl Contract for X12 {
         &self.descriptor
     }
 
-    fn identify(&self, stream: &Stream) -> Result<bool, ContractError> {
+    fn identify(&self, stream: &XmipStream) -> Result<bool, ContractError> {
         if stream.media_type().is_some_and(|m| {
             contract::media::essence(m).eq_ignore_ascii_case("application/EDI-X12")
         }) {
@@ -164,7 +164,7 @@ impl Contract for X12 {
         Ok(stream.load()?.starts_with(b"ISA"))
     }
 
-    fn validate(&self, stream: &Stream) -> Result<ValidationResult, ContractError> {
+    fn validate(&self, stream: &XmipStream) -> Result<ValidationResult, ContractError> {
         let text = match contract::text(stream)? {
             Ok(text) => text,
             Err(error) => {
@@ -246,7 +246,7 @@ impl ContractFactory for X12Factory {
 mod tests {
     use super::*;
     use contract::fixture::stream_as as stream;
-    use xcore::StreamId;
+    use xcore::XmipStreamId;
 
     const ORDER: &str = "ISA*00*          *00*          *ZZ*SENDER         *ZZ*RECEIVER       \
 *260908*1030*U*00401*000000001*0*P*>~GS*PO*SENDER*RECEIVER*20260908*1030*1*X*004010~\
@@ -305,7 +305,7 @@ GE*1*1~IEA*1*000000001~";
             .validate(&stream("ISA*short~", None))
             .expect(JUDGED);
         assert_eq!(result.issues[0].code, "malformed");
-        let binary = Stream::new(StreamId::new(1), vec![0xff, 0xfe], None);
+        let binary = XmipStream::new(XmipStreamId::new(1), vec![0xff, 0xfe], None);
         assert!(!X12::new().validate(&binary).expect(JUDGED).valid);
         assert!(TransactionSet::parse("85").is_err());
         assert!(TransactionSet::parse("850:").is_err());
