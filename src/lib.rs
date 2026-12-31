@@ -49,7 +49,7 @@ use contract::{
     ValidationResult,
 };
 #[cfg(feature = "default")]
-use stream::XmipStream;
+use stream::BaseStream;
 #[cfg(feature = "default")]
 use syntax::Interchange;
 #[cfg(feature = "default")]
@@ -155,7 +155,7 @@ impl Contract for X12 {
         &self.descriptor
     }
 
-    fn identify(&self, stream: &XmipStream) -> Result<bool, ContractError> {
+    fn identify(&self, stream: &BaseStream) -> Result<bool, ContractError> {
         if stream.media_type().is_some_and(|m| {
             contract::media::essence(m).eq_ignore_ascii_case("application/EDI-X12")
         }) {
@@ -164,7 +164,7 @@ impl Contract for X12 {
         Ok(stream.load()?.starts_with(b"ISA"))
     }
 
-    fn validate(&self, stream: &XmipStream) -> Result<ValidationResult, ContractError> {
+    fn validate(&self, stream: &BaseStream) -> Result<ValidationResult, ContractError> {
         let text = match contract::text(stream)? {
             Ok(text) => text,
             Err(error) => {
@@ -246,6 +246,7 @@ impl ContractFactory for X12Factory {
 mod tests {
     use super::*;
     use contract::fixture::stream_as as stream;
+    use stream::XmipStream;
     use xcore::XmipStreamId;
 
     const ORDER: &str = "ISA*00*          *00*          *ZZ*SENDER         *ZZ*RECEIVER       \
